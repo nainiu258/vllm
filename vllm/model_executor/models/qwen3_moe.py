@@ -39,6 +39,8 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.distributed.eplb.freebalance import FreeBalanceObserver
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention
@@ -46,6 +48,7 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
 )
+from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -399,6 +402,26 @@ class Qwen3MoeDecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
+        self.freebalance_observer: FreeBalanceObserver | None = None
+        if (
+            vllm_config.parallel_config.eplb_config.freebalance_mode != "off"
+            and isinstance(self.mlp, Qwen3MoeSparseMoeBlock)
+        ):
+            router = self.mlp.experts.router
+            if not isinstance(router, BaseRouter) or (
+                self.mlp.experts.routed_experts.quant_method.is_monolithic
+            ):
+                raise ValueError(
+                    "FreeBalance observation requires a modular MoE backend."
+                )
+            moe_layer_idx = sum(
+                i not in mlp_only_layers and (i + 1) % config.decoder_sparse_step == 0
+                for i in range(layer_idx)
+            )
+            self.freebalance_observer = FreeBalanceObserver(
+                layer_idx, moe_layer_idx, self.mlp.gate, router
+            )
+            router.freebalance_observer = self.freebalance_observer
 
     def forward(
         self,
@@ -412,10 +435,45 @@ class Qwen3MoeDecoderLayer(nn.Module):
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        if self.freebalance_observer is not None and is_forward_context_available():
+            batch = get_forward_context().additional_kwargs.get("freebalance_batch")
+            if batch is not None:
+                self.freebalance_observer.predict(
+                    residual,
+                    batch,
+                    actual_start=(
+                        batch.actual_start
+                        if self.mlp.experts.do_naive_dispatch_combine
+                        else 0
+                    ),
+                )
+        attention_start = None
+        if self.freebalance_observer is not None and is_forward_context_available():
+            active = get_forward_context().additional_kwargs.get("freebalance_batch")
+            if (
+                active is not None
+                and active.coordinator is not None
+                and active.coordinator.migrator is not None
+                and self.freebalance_observer.pending is not None
+            ):
+                attention_start = torch.cuda.Event(enable_timing=True)
+                attention_start.record()
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
         )
+
+        if self.freebalance_observer is not None and is_forward_context_available():
+            batch = get_forward_context().additional_kwargs.get("freebalance_batch")
+            if (
+                batch is not None
+                and batch.coordinator is not None
+                and batch.coordinator.migrator is not None
+                and self.freebalance_observer.pending is not None
+            ):
+                batch.coordinator.migrator.attention_complete(
+                    self.freebalance_observer.layer_idx, attention_start
+                )
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)

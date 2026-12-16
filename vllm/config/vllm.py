@@ -1564,6 +1564,29 @@ class VllmConfig:
             f'dtype="{model_dtype}". Please set `--kv-cache-dtype` to {allowed}.'
         )
 
+    def _verify_freebalance_config(self) -> None:
+        if self.parallel_config.eplb_config.freebalance_mode == "off":
+            return
+        model = self.model_config
+        if model is None or model.architectures != ["Qwen3MoeForCausalLM"]:
+            raise ValueError(
+                "FreeBalance observation only supports Qwen3MoeForCausalLM."
+            )
+        if model.model_impl not in ("auto", "vllm") or model.runner_type != "generate":
+            raise ValueError("FreeBalance requires the native vLLM generate model.")
+        if not current_platform.is_cuda():
+            raise ValueError("FreeBalance observation requires CUDA.")
+        if model.dtype != torch.bfloat16 or self.quant_config is not None:
+            raise ValueError("FreeBalance requires BF16 weights without quantization.")
+        if not model.enforce_eager:
+            raise ValueError("FreeBalance requires enforce_eager=True.")
+        if self.lora_config is not None or self.speculative_config is not None:
+            raise ValueError(
+                "FreeBalance does not support LoRA or speculative decoding."
+            )
+        if envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY:
+            raise ValueError("FreeBalance does not support simulated routing.")
+
     def __post_init__(self):
         """Verify configs are valid & consistent with each other."""
         # To give each torch profile run a unique instance name.
@@ -1673,6 +1696,7 @@ class VllmConfig:
             self.quant_config = VllmConfig._get_quantization_config(
                 self.model_config, self.load_config
             )
+        self._verify_freebalance_config()
         self._verify_direct_reload_compat()
 
         # "dummy" reads no weights at all, and the sharded formats read a vLLM

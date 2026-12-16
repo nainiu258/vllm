@@ -1722,8 +1722,7 @@ _EPLB: GroupCoordinator | None = None
 def get_eplb_group() -> GroupCoordinator:
     assert _EPLB is not None, (
         "EPLB group is not initialized. "
-        "EPLB group is only created for MoE models when EPLB is enabled. "
-        "Ensure parallel_config.enable_eplb is True."
+        "EPLB group is created for MoE models with EPLB or FreeBalance enabled."
     )
     return _EPLB
 
@@ -2432,13 +2431,16 @@ def initialize_model_parallel(
                 use_all2all=use_all2all,
             )
 
-        # Create EPLB group with the same ranks as EP if EPLB is enabled.
+        # EPLB and FreeBalance use a separate group with the same ranks as EP.
         # This is a separate process group to isolate EPLB communications
         # from MoE forward pass collectives and prevent deadlocks when
         # using torch.distributed in execution with torch.distributed in EPLB.
         global _EPLB
         assert _EPLB is None, "EPLB group is already initialized"
-        if config.parallel_config.enable_eplb:
+        if (
+            config.parallel_config.enable_eplb
+            or config.parallel_config.eplb_config.freebalance_mode != "off"
+        ):
             if enable_elastic_ep:
                 with _elastic_join_warmup_ctx():
                     _EPLB = _init_stateless_group(

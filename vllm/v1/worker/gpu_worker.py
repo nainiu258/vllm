@@ -1058,6 +1058,7 @@ class Worker(WorkerBase):
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        self.model_runner.freebalance_observation_ready = False
         # Warmup forwards record expert load like real ones.
         with self.model_runner.eplb.suppress():
             return self._compile_or_warm_up_model()
@@ -1255,6 +1256,8 @@ class Worker(WorkerBase):
             )
 
             trigger_inductor_lazy_init(self.device)
+
+        self.model_runner.freebalance_observation_ready = True
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.

@@ -51,7 +51,11 @@ from vllm.distributed.parallel_state import (
     get_pp_group,
     single_pp_stage,
 )
-from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    get_forward_context,
+    set_forward_context,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
@@ -222,6 +226,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.observability_config = vllm_config.observability_config
         self.jit_warmup_registry = JitWarmupRegistry(vllm_config)
+        self.freebalance_observation_ready = False
 
         self.device = device
         self.dtype = self.model_config.dtype
@@ -2170,6 +2175,34 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
             ):
+                observation_batch = None
+                if (
+                    self.eplb.freebalance is not None
+                    and self.freebalance_observation_ready
+                    and (
+                        input_batch.num_tokens > 1
+                        or (
+                            dp_sync_state is not None
+                            and int(dp_sync_state.num_tokens_across_dp.max()) > 1
+                        )
+                    )
+                ):
+                    actual_start = 0
+                    rank = self.parallel_config.data_parallel_rank
+                    if dp_sync_state is not None:
+                        actual_start = int(
+                            dp_sync_state.num_tokens_across_dp[:rank].sum()
+                        )
+                    observation_batch = self.eplb.freebalance.begin_batch(
+                        0 if dummy_run else input_batch.num_tokens,
+                        bool(not dummy_run and input_batch.is_prefilling_np.all()),
+                        ready=not self.eplb.suppressed,
+                        actual_start=actual_start,
+                    )
+                    if observation_batch is not None:
+                        get_forward_context().additional_kwargs["freebalance_batch"] = (
+                            observation_batch
+                        )
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata
                 )
@@ -2189,6 +2222,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 else:
                     # Eager (NONE): call the raw model directly.
                     model_output = self.model(**model_inputs)
+                if observation_batch is not None:
+                    self.eplb.freebalance.finish_batch(observation_batch)
+                    if self.eplb.freebalance.migrator is None:
+                        for observation in observation_batch.observations:
+                            logger.info(
+                                "FreeBalance observation: %s", observation.metrics()
+                            )
 
         self.kv_connector.finish_forward()
 
@@ -2524,6 +2564,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def shutdown(self) -> None:
         """Release GPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
+        if self.eplb.freebalance is not None:
+            migrator = self.eplb.freebalance.migrator
+            if migrator is not None:
+                migrator.close()
+            self.eplb.freebalance = None
         torch.accelerator.synchronize()
         if current_platform.is_rocm():
             # RCCL's ncclCommAbort waits for live graphs that captured the comm:

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import abstractmethod
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -15,6 +16,9 @@ from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+
+if TYPE_CHECKING:
+    from vllm.distributed.eplb.freebalance import FreeBalanceObserver
 
 if current_platform.is_cuda_alike() or current_platform.is_xpu():
 
@@ -168,6 +172,7 @@ class BaseRouter(FusedMoERouter):
         self.top_k = top_k
         self.global_num_experts = global_num_experts
         self.capture_fn: Callable[[torch.Tensor], None] | None = None
+        self.freebalance_observer: FreeBalanceObserver | None = None
 
     def set_capture_fn(self, capture_fn: Callable[[torch.Tensor], None] | None) -> None:
         """Set a capture callback for logical routed expert IDs."""
@@ -245,6 +250,20 @@ class BaseRouter(FusedMoERouter):
         """
         raise NotImplementedError
 
+    def select_logical_experts(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        topk_indices_dtype: torch.dtype | None = None,
+        *,
+        input_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Select logical experts without mapping, load recording or capture."""
+        weights, ids = self._compute_routing(
+            hidden_states, router_logits, topk_indices_dtype, input_ids=input_ids
+        )
+        return weights, self._convert_indices_dtype(ids, topk_indices_dtype)
+
     def _select_experts(
         self,
         hidden_states: torch.Tensor,
@@ -279,6 +298,9 @@ class BaseRouter(FusedMoERouter):
         topk_weights, topk_ids = self._compute_routing(
             hidden_states, router_logits, topk_indices_dtype, input_ids=input_ids
         )
+
+        if self.freebalance_observer is not None:
+            self.freebalance_observer.record_actual(topk_ids)
 
         # Capture logical ids before EPLB mapping.
         if self.capture_fn is not None:

@@ -936,3 +936,624 @@ def test_eplb_communicator_pipeline_parallel(world_size, backend):
     if torch.accelerator.device_count() < world_size:
         pytest.skip(f"Need at least {world_size} GPUs to run the test")
     distributed_run(_test_eplb_communicator_pipeline_parallel, world_size, backend)
+
+
+def _test_freebalance_global_statistics_worker(env, world_size, model_path):
+    from vllm.config import ModelConfig, ParallelConfig
+    from vllm.config.parallel import EPLBConfig
+    from vllm.distributed.eplb.freebalance import (
+        FreeBalanceBudget,
+        FreeBalanceCoordinator,
+        FreeBalancePlacement,
+    )
+    from vllm.distributed.parallel_state import get_ep_group, get_eplb_group
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.models.qwen3_moe import Qwen3MoeDecoderLayer
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    set_env_vars_and_device(env)
+    rank = int(env["RANK"])
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=model_path,
+            dtype="bfloat16",
+            enforce_eager=True,
+            skip_tokenizer_init=True,
+            max_model_len=64,
+        ),
+        parallel_config=ParallelConfig(
+            data_parallel_size=world_size,
+            data_parallel_size_local=world_size,
+            data_parallel_rank=rank,
+            data_parallel_rank_local=rank,
+            enable_expert_parallel=True,
+            all2all_backend="allgather_reducescatter",
+            distributed_executor_backend="uni",
+            eplb_config=EPLBConfig(freebalance_mode="observe"),
+        ),
+        kernel_config={"moe_backend": "triton", "enable_jit_warmup": False},
+    )
+    device = torch.device(f"cuda:{rank}")
+    with set_current_vllm_config(config), set_default_torch_dtype(torch.bfloat16):
+        ensure_model_parallel_initialized(1, 1)
+        layer = Qwen3MoeDecoderLayer(config, prefix="model.layers.3").to(device)
+        coordinator = FreeBalanceCoordinator.from_model(
+            torch.nn.Sequential(layer), device
+        )
+        assert get_eplb_group().device_group is not get_ep_group().device_group
+        observer = layer.freebalance_observer
+        with torch.no_grad():
+            observer.gate.weight.copy_(torch.eye(4, 128, device=device))
+        assert coordinator.begin_batch(0, False) is None
+        assert (
+            coordinator.begin_batch(1, rank == 0) is None
+        )  # One decode/mixed rank vetoes.
+        assert coordinator.begin_batch(1, True, ready=rank == 0) is None
+        bad_budget = FreeBalanceBudget(
+            (float("nan"), 2.0) if rank else (2.0, 2.0), ((0.0, 2.0), (2.0, 0.0))
+        )
+        with pytest.raises(ValueError, match="budgets"):
+            coordinator.begin_batch(1, True, budget=bad_budget)
+        saved = []
+        for n0, n1 in ((3, 0), (2, 5), (0, 4)):
+            local_tokens = (n0, n1)[rank]
+            sizes = (max(1, n0) + 2, max(1, n1) + 2)  # dummy rows and tail padding
+            budget = FreeBalanceBudget(
+                (2.0 + rank, 2.0 + rank), ((0.0, 4.0 + rank), (4.0 + rank, 0.0))
+            )
+            batch = coordinator.begin_batch(
+                local_tokens,
+                local_tokens > 0,
+                actual_start=sum(sizes[:rank]),
+                budget=budget,
+            )
+            assert batch.context.tokens_across_ranks == (n0, n1)
+            assert batch.context.budget == FreeBalanceBudget(
+                (2.0, 2.0), ((0.0, 4.0), (4.0, 0.0))
+            )
+            assert batch.context.placements[0].physical_to_logical.tolist() == [
+                0,
+                1,
+                2,
+                3,
+            ]
+            x = torch.zeros(sizes[rank], 128, dtype=torch.bfloat16, device=device)
+            x[:, :4] = torch.tensor(
+                [4.0, 3.0, 2.0, 1.0] if rank == 0 else [1.0, 2.0, 3.0, 4.0],
+                device=device,
+            )
+            actual = torch.tensor(
+                [[0, 1]] * sizes[0] + [[3, 2]] * sizes[1],
+                dtype=torch.int32,
+                device=device,
+            )
+            with set_forward_context(None, config):
+                p = observer.predict(x, batch)
+                observer.record_actual(actual)
+            coordinator.finish_batch(batch)
+            w = batch.workloads[0]
+            torch.testing.assert_close(
+                w.expert_counts,
+                torch.tensor([n0, n0, n1, n1], device=device),
+                rtol=0,
+                atol=0,
+            )
+            torch.testing.assert_close(w.actual_counts, w.expert_counts, rtol=0, atol=0)
+            assert p.expert_counts.sum().item() == 2 * local_tokens
+            metrics = batch.observations[0].metrics()
+            assert metrics["global_tokens"] == n0 + n1
+            assert metrics["global_actual_assignments"] == 2 * (n0 + n1)
+            assert metrics["global_topk_hit"] == 1.0
+            assert metrics["global_count_error"] == 0.0
+            saved.append((batch, p, w))
+        assert saved[0][2].expert_counts.tolist() == [3, 3, 0, 0]
+        assert (
+            saved[0][2].expert_counts.data_ptr() != saved[1][2].expert_counts.data_ptr()
+        )
+        assert saved[1][0].context.batch_id == saved[0][0].context.batch_id + 1
+        mismatched = FreeBalanceCoordinator(
+            (FreeBalancePlacement(3, 0, rank, torch.arange(4)),),
+            device,
+            get_eplb_group(),
+        )
+        with pytest.raises(RuntimeError, match="placement version mismatch"):
+            mismatched.begin_batch(1, True)
+        # A late result from an earlier batch must fail on every rank, before NCCL.
+        batch = coordinator.begin_batch(1, True)
+        with (
+            set_forward_context(None, config),
+            pytest.raises(RuntimeError, match="layer or batch"),
+        ):
+            if rank == 0:
+                observer.predict(
+                    torch.ones(1, 128, dtype=torch.bfloat16, device=device), batch
+                )
+            else:
+                coordinator.aggregate_prediction(saved[0][1], saved[0][0])
+        phases = FreeBalanceCoordinator(
+            (FreeBalancePlacement(3, 0, 0, torch.arange(4)),), device, get_eplb_group()
+        )
+        batch = phases.begin_batch(1, True)
+        with pytest.raises(RuntimeError, match="phase mismatch"):
+            if rank == 0:
+                phases.finish_batch(batch)
+            else:
+                phases.aggregate_prediction(saved[0][1], batch)
+        torch.cuda.synchronize()
+
+
+@pytest.mark.distributed
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA observation only")
+def test_freebalance_global_statistics_with_idle_ranks(tmp_path):
+    """Real DP+EP groups agree on counts, eligibility and budget with padding."""
+    from transformers import Qwen3MoeConfig
+
+    Qwen3MoeConfig(
+        architectures=["Qwen3MoeForCausalLM"],
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        moe_intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        decoder_sparse_step=2,
+        mlp_only_layers=[1],
+        max_position_embeddings=64,
+    ).save_pretrained(tmp_path)
+    distributed_run(_test_freebalance_global_statistics_worker, 2, str(tmp_path))
+
+
+def _test_freebalance_dp_llm_worker(env, world_size, model_path, mode="observe"):
+    import logging
+
+    from tests.conftest import VllmRunner
+    from vllm import SamplingParams
+    from vllm.distributed.parallel_state import get_eplb_group
+
+    set_env_vars_and_device(env)
+    rank = int(env["RANK"])
+    with VllmRunner(
+        model_path,
+        dtype="bfloat16",
+        enforce_eager=True,
+        skip_tokenizer_init=True,
+        distributed_executor_backend="external_launcher",
+        data_parallel_size=world_size,
+        data_parallel_size_local=world_size,
+        enable_expert_parallel=True,
+        all2all_backend="allgather_reducescatter",
+        eplb_config={"freebalance_mode": mode},
+        max_model_len=64,
+        max_num_seqs=2,
+        max_num_batched_tokens=16,
+        gpu_memory_utilization=0.15,
+        kv_cache_memory_bytes=4 * 1024 * 1024,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        default_torch_num_threads=1,
+        kernel_config={"moe_backend": "triton", "enable_jit_warmup": False},
+    ) as runner:
+        records = []
+
+        class Handler(logging.Handler):
+            def emit(self, record):
+                if record.msg == "FreeBalance observation: %s":
+                    records.append(dict(record.args))
+
+        logger = logging.getLogger("vllm.v1.worker.gpu.model_runner")
+        handler = Handler()
+        logger.addHandler(handler)
+        params = SamplingParams(temperature=0, max_tokens=2, ignore_eos=True)
+        try:
+            for lengths in ((8, 3), (8, 0), (0, 5), (0, 5)):
+                records.clear()
+                length = lengths[rank]
+                prompts = (
+                    [{"prompt_token_ids": list(range(1, length + 1))}] if length else []
+                )
+                outputs = runner.llm.generate(prompts, params, use_tqdm=False)
+                assert len(outputs) == int(length > 0)
+                if outputs:
+                    assert len(outputs[0].outputs[0].token_ids) == 2
+                if mode == "migrate":
+
+                    def migration_records(model):
+                        return model.freebalance_coordinator.migrator.records.copy()
+
+                    migrated = runner.llm.apply_model(migration_records)[0]
+                    assert len(migrated) == 1
+                    assert migrated[0]["swaps"] == 0
+                    assert migrated[0]["placement_versions"] == [0]
+                    assert migrated[0]["skipped_reason"] == "small_window_support_limit"
+                    assert migrated[0]["tokens_across_ranks"] == list(lengths)
+                    assert not records
+                    runner.llm.apply_model(
+                        lambda model: (
+                            model.freebalance_coordinator.migrator.records.clear()
+                        )
+                    )
+                    continue
+                assert len(records) == 1  # No decode or warmup observations.
+                record = records[0]
+                assert record["tokens"] == length
+                assert record["global_tokens"] == sum(lengths)
+                assert record["global_predicted_assignments"] == 2 * sum(lengths)
+                assert record["global_actual_assignments"] == 2 * sum(lengths)
+                assert record["layer"] == 3 and record["moe_layer"] == 0
+                gathered = [None] * world_size
+                torch.distributed.all_gather_object(
+                    gathered, record, group=get_eplb_group().cpu_group
+                )
+                for key in (
+                    "batch_id",
+                    "placement_version",
+                    "global_tokens",
+                    "global_topk_hit",
+                    "global_count_error",
+                ):
+                    assert gathered[0][key] == gathered[1][key], key
+                assert [r["tokens"] for r in gathered] == list(lengths)
+            if mode == "migrate":
+                # Unequal requests with a 16-token scheduler budget exercise
+                # chunked prefill, batch>1 and prefill/decode overlap.
+                runner.llm.apply_model(
+                    lambda model: model.freebalance_coordinator.migrator.records.clear()
+                )
+                batch_prompts = [
+                    {"prompt_token_ids": list(range(1, n + 1))} for n in (8, 32)
+                ]
+                outputs = runner.llm.generate(batch_prompts, params, use_tqdm=False)
+                assert len(outputs) == 2
+                assert all(len(out.outputs[0].token_ids) == 2 for out in outputs)
+                rows = runner.llm.apply_model(migration_records)[0]
+                assert rows
+                assert all(row["swaps"] == 0 for row in rows)
+                assert len(rows) < 5  # Decode/mixed forwards do not schedule swaps.
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
+            raise
+        finally:
+            logger.removeHandler(handler)
+
+
+@pytest.mark.distributed
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA observation only")
+@pytest.mark.parametrize("mode", ["observe", "migrate"])
+def test_freebalance_dp_llm_includes_idle_rank(tmp_path, mode):
+    """LLM entry point counts only originating tokens, including zero-work peers."""
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    torch.manual_seed(0)
+    config = Qwen3MoeConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        moe_intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        decoder_sparse_step=2,
+        mlp_only_layers=[1],
+        max_position_embeddings=64,
+    )
+    Qwen3MoeForCausalLM(config).to(torch.bfloat16).save_pretrained(tmp_path)
+    distributed_run(_test_freebalance_dp_llm_worker, 2, str(tmp_path), mode)
+
+
+def _test_oewf_qwen_entrypoint_worker(env, world_size, model_path):
+    from tests.conftest import VllmRunner
+    from vllm import SamplingParams
+    from vllm.distributed.eplb.oewf import OewfRuntime
+
+    set_env_vars_and_device(env)
+    rank = int(env["RANK"])
+    lengths = (32, 256) if world_size == 2 else (32, 64, 128, 256)
+    with VllmRunner(
+        model_path,
+        dtype="bfloat16",
+        enforce_eager=True,
+        skip_tokenizer_init=True,
+        distributed_executor_backend="external_launcher",
+        data_parallel_size=world_size,
+        data_parallel_size_local=world_size,
+        enable_expert_parallel=True,
+        all2all_backend="allgather_reducescatter",
+        max_model_len=272,
+        max_num_seqs=1,
+        max_num_batched_tokens=256,
+        gpu_memory_utilization=0.15,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        default_torch_num_threads=1,
+        kernel_config={"moe_backend": "triton", "enable_jit_warmup": False},
+    ) as runner:
+
+        def install(model):
+            model.oewf_runtime = OewfRuntime(model, buffer_experts=2, early_experts=1)
+
+        runner.llm.apply_model(install)
+        prompt = {"prompt_token_ids": [1 + i % 100 for i in range(lengths[rank])]}
+        params = SamplingParams(
+            temperature=0, max_tokens=3, ignore_eos=True, logprobs=5
+        )
+        reference = runner.llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
+        try:
+            for mode in ("async", "original", "estimate", "early", "hybrid"):
+
+                def activate(model, mode=mode):
+                    model.oewf_runtime.configure(mode, lengths)
+
+                runner.llm.apply_model(activate)
+                output = runner.llm.generate([prompt], params, use_tqdm=False)[
+                    0
+                ].outputs[0]
+                assert output.token_ids == reference.token_ids
+                for a, b, token in zip(
+                    reference.logprobs, output.logprobs, output.token_ids
+                ):
+                    assert abs(a[token].logprob - b[token].logprob) <= 0.05
+
+                def results(model):
+                    r = model.oewf_runtime
+                    return r.records, r.active
+
+                records, active = runner.llm.apply_model(results)[0]
+                assert not active  # Decode returned to the native path.
+                assert len(records) == 3
+                assert [r["layer"] for r in records] == [0, 1, 2]
+                assert all(r["assignments"] == sum(lengths) * 2 for r in records)
+        finally:
+            runner.llm.apply_model(lambda model: model.oewf_runtime.close())
+
+
+@pytest.mark.distributed
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA BF16 prototype")
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_oewf_qwen_prefill_preserves_outputs_and_native_decode(tmp_path, world_size):
+    """Real DP LLM routing executes every assignment once and keeps decode native."""
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    torch.manual_seed(0)
+    config = Qwen3MoeConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        moe_intermediate_size=128,
+        num_hidden_layers=3,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        num_experts=8,
+        num_experts_per_tok=2,
+        decoder_sparse_step=1,
+        max_position_embeddings=512,
+    )
+    Qwen3MoeForCausalLM(config).to(torch.bfloat16).save_pretrained(tmp_path)
+    distributed_run(_test_oewf_qwen_entrypoint_worker, world_size, str(tmp_path))
+
+
+def _test_freebalance_fixed_swaps_worker(env, world_size, model_path, communicator):
+    from tests.conftest import VllmRunner
+    from vllm import SamplingParams
+    from vllm.distributed.eplb.freebalance import (
+        FreeBalanceBudget,
+        FreeBalancePlan,
+        FreeBalanceSwap,
+    )
+    from vllm.distributed.parallel_state import get_eplb_group
+
+    set_env_vars_and_device(env)
+    rank = int(env["RANK"])
+    with VllmRunner(
+        model_path,
+        dtype="bfloat16",
+        enforce_eager=True,
+        skip_tokenizer_init=True,
+        distributed_executor_backend="external_launcher",
+        data_parallel_size=world_size,
+        data_parallel_size_local=world_size,
+        enable_expert_parallel=True,
+        all2all_backend="allgather_reducescatter",
+        eplb_config={"freebalance_mode": "migrate", "communicator": communicator},
+        max_model_len=64,
+        max_num_seqs=1,
+        max_num_batched_tokens=32,
+        gpu_memory_utilization=0.15,
+        kv_cache_memory_bytes=1024 * 1024,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        kernel_config={"moe_backend": "triton", "enable_jit_warmup": False},
+    ) as runner:
+
+        def snapshot(model):
+            c = model.freebalance_coordinator
+            layer = c.migrator.layers[0]
+            return [t.detach().cpu().clone() for t in c.migrator.weights(layer)]
+
+        before = runner.llm.apply_model(snapshot)[0]
+        originals = [None] * world_size
+        torch.distributed.all_gather_object(
+            originals, before, group=get_eplb_group().cpu_group
+        )
+        prompt = {"prompt_token_ids": list(range(1, 17))}
+        params = SamplingParams(
+            temperature=0, max_tokens=3, ignore_eos=True, logprobs=5
+        )
+        reference = runner.llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
+        for round_id in range(2):
+
+            def swap(model):
+                c = model.freebalance_coordinator
+                old = c.placements[0]
+                slots = len(old.physical_to_logical) // world_size
+                changed = old.physical_to_logical.clone()
+                swaps = (FreeBalanceSwap(0, 0, 1, 0), FreeBalanceSwap(0, 1, 1, 1))
+                for s in swaps:
+                    a, b = (
+                        s.src_rank * slots + s.src_slot,
+                        s.dst_rank * slots + s.dst_slot,
+                    )
+                    changed[a], changed[b] = changed[b].clone(), changed[a].clone()
+                budget = FreeBalanceBudget(
+                    (10,) * world_size,
+                    tuple(
+                        tuple(10 if a != b else 0 for b in range(world_size))
+                        for a in range(world_size)
+                    ),
+                )
+                event = torch.cuda.Event()
+                event.record()
+                empty = FreeBalancePlan(
+                    old, budget, (), old.physical_to_logical.clone()
+                )
+                c.migrator.apply_fixed_plan(empty, event)
+                assert c.placements[0].version == old.version
+                plan = FreeBalancePlan(old, budget, swaps, changed)
+                c.migrator.apply_fixed_plan(plan, event)
+                with pytest.raises(RuntimeError, match="stale or inconsistent"):
+                    c.migrator.apply_fixed_plan(plan, event)
+                return changed.tolist(), c.placements[0].version
+
+            mapping, version = runner.llm.apply_model(swap)[0]
+            assert version == round_id + 1
+            after = runner.llm.apply_model(snapshot)[0]
+            slots = 8 // world_size
+            for slot, expert in enumerate(mapping[rank * slots : (rank + 1) * slots]):
+                src_rank, src_slot = divmod(expert, slots)
+                for actual, expected in zip(after, originals[src_rank]):
+                    assert torch.equal(actual[slot], expected[src_slot])
+            output = runner.llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
+            assert output.token_ids == reference.token_ids
+            for a, b in zip(output.logprobs, reference.logprobs):
+                assert a.keys() == b.keys()
+                assert max(abs(a[t].logprob - b[t].logprob) for t in a) <= 0.05
+        assert runner.llm.apply_model(snapshot)[0][0].equal(before[0])
+
+
+@pytest.mark.distributed
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA BF16 migration")
+@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("communicator", ["torch_nccl", "symm_mem"])
+def test_freebalance_fixed_swaps_keep_real_weights_and_logical_outputs(
+    tmp_path, world_size, communicator
+):
+    """Multiple staged swaps and reverse swaps preserve each logical expert tensor."""
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    torch.manual_seed(0)
+    config = Qwen3MoeConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        moe_intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        num_experts=8,
+        num_experts_per_tok=2,
+        max_position_embeddings=64,
+    )
+    Qwen3MoeForCausalLM(config).to(torch.bfloat16).save_pretrained(tmp_path)
+    distributed_run(
+        _test_freebalance_fixed_swaps_worker, world_size, str(tmp_path), communicator
+    )
+
+
+def _test_freebalance_pinned_prediction_worker(env, world_size, model_path):
+    from tests.conftest import VllmRunner
+    from vllm import SamplingParams
+
+    set_env_vars_and_device(env)
+    rank = int(env["RANK"])
+    with VllmRunner(
+        model_path,
+        dtype="bfloat16",
+        enforce_eager=True,
+        skip_tokenizer_init=True,
+        distributed_executor_backend="external_launcher",
+        data_parallel_size=world_size,
+        data_parallel_size_local=world_size,
+        enable_expert_parallel=True,
+        all2all_backend="allgather_reducescatter",
+        eplb_config={"freebalance_mode": "migrate"},
+        max_model_len=16400,
+        max_num_seqs=1,
+        max_num_batched_tokens=16385,
+        gpu_memory_utilization=0.15,
+        kv_cache_memory_bytes=16 * 1024 * 1024,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        default_torch_num_threads=1,
+        kernel_config={"moe_backend": "triton", "enable_jit_warmup": False},
+    ) as runner:
+
+        def staged(model):
+            migrator = model.freebalance_coordinator.migrator
+            host = migrator.prediction_cpu
+            records = migrator.records.copy()
+            migrator.records.clear()
+            return host.is_pinned(), host.data_ptr(), host.clone(), records
+
+        params = SamplingParams(
+            temperature=0, max_tokens=2, ignore_eos=True, logprobs=5
+        )
+        pointer = None
+        reference = None
+        for lengths in ((16384, 16384), (16385, 16384), (16384, 16384)):
+            prompt = {"prompt_token_ids": [1 + i % 100 for i in range(lengths[rank])]}
+            result = runner.llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
+            pinned, current, counts, records = runner.llm.apply_model(staged)[0]
+            assert pinned
+            assert counts.dtype == torch.int64 and counts.shape == (8,)
+            assert int(counts.sum()) == lengths[rank] * 2
+            assert len(records) == 1 and records[0]["swaps"] == 0
+            assert records[0]["new_version"] == 0
+            assert records[0]["actual_max_mean_before"] > 0
+            if pointer is None:
+                pointer = current
+            assert pointer == current
+            if lengths == (16384, 16384):
+                if reference is None:
+                    reference = result
+                else:
+                    assert result.token_ids == reference.token_ids
+                    for a, b in zip(result.logprobs, reference.logprobs):
+                        assert a.keys() == b.keys()
+                        assert all(a[token].logprob == b[token].logprob for token in a)
+
+
+@pytest.mark.distributed
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="CUDA pinned migration staging"
+)
+def test_freebalance_pinned_prediction_staging_preserves_counts_across_batches(
+    tmp_path,
+):
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    torch.manual_seed(0)
+    config = Qwen3MoeConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        moe_intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        num_experts=8,
+        num_experts_per_tok=2,
+        max_position_embeddings=16400,
+    )
+    Qwen3MoeForCausalLM(config).to(torch.bfloat16).save_pretrained(tmp_path)
+    distributed_run(_test_freebalance_pinned_prediction_worker, 2, str(tmp_path))

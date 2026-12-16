@@ -519,3 +519,143 @@ def test_preserve_intragpu_slots(
         num_ranks,
         slots_per_gpu,
     )
+
+
+@pytest.mark.parametrize("budget_ms,expected", [(0, 0), (0.9, 0), (1, 1), (10, 2)])
+def test_freebalance_swap_planner_respects_each_link_and_fixed_slots(
+    budget_ms, expected
+):
+    from vllm.distributed.eplb.freebalance import (
+        FreeBalanceBudget,
+        FreeBalancePlacement,
+    )
+    from vllm.distributed.eplb.freebalance_planner import FreeBalanceCost, plan_swaps
+
+    placement = FreeBalancePlacement(0, 0, 7, torch.arange(8))
+    budget = FreeBalanceBudget((budget_ms,) * 2, ((0, budget_ms), (budget_ms, 0)))
+    cost = FreeBalanceCost(((0, 0), (0, 0)), ((0, 2), (2, 0)), (0, 0))
+    counts = [10, 10, 1, 1, 0, 0, 0, 0]
+    plan = plan_swaps(counts, placement, budget, [1] * 8, cost)
+    assert len(plan.swaps) == expected
+    assert sorted(plan.new_physical_to_logical.tolist()) == list(range(8))
+    assert len({(s.src_rank, s.src_slot) for s in plan.swaps}) == expected
+    assert all(v <= budget_ms for v in plan.rank_cost_ms)
+    assert plan.rank_cost_ms[0] == len(plan.swaps)
+    assert torch.equal(
+        plan.new_physical_to_logical,
+        plan_swaps(counts, placement, budget, [1] * 8, cost).new_physical_to_logical,
+    )
+    assert placement.physical_to_logical.tolist() == list(range(8))
+    if expected:
+        assert plan.predicted_gain > 0
+
+
+@pytest.mark.parametrize("counts", [[0, 0, 0, 0], [5, 5, 5, 5], [100, 0, 0, 0]])
+def test_freebalance_swap_planner_does_not_fake_balancing_one_hotspot(counts):
+    from vllm.distributed.eplb.freebalance import (
+        FreeBalanceBudget,
+        FreeBalancePlacement,
+    )
+    from vllm.distributed.eplb.freebalance_planner import FreeBalanceCost, plan_swaps
+
+    p = FreeBalancePlacement(1, 0, 0, torch.arange(4))
+    budget = FreeBalanceBudget((10, 10), ((0, 10), (10, 0)))
+    cost = FreeBalanceCost(((0, 0), (0, 0)), ((0, 2), (2, 0)), (0, 0))
+    plan = plan_swaps(counts, p, budget, [1] * 4, cost)
+    assert not plan.swaps
+    assert plan.predicted_gain == 0
+
+
+def test_freebalance_rank_budget_can_veto_a_link_with_capacity():
+    from vllm.distributed.eplb.freebalance import (
+        FreeBalanceBudget,
+        FreeBalancePlacement,
+    )
+    from vllm.distributed.eplb.freebalance_planner import FreeBalanceCost, plan_swaps
+
+    p = FreeBalancePlacement(0, 0, 0, torch.arange(4))
+    budget = FreeBalanceBudget((10, 0.5), ((0, 10), (10, 0)))
+    cost = FreeBalanceCost(((0, 0), (0, 0)), ((0, 2), (2, 0)), (0, 0))
+    assert not plan_swaps([10, 9, 0, 0], p, budget, [1] * 4, cost).swaps
+
+
+@pytest.mark.parametrize("budget_ms,swaps", [(51, 0), (65.2, 1), (200, 1)])
+def test_freebalance_planner_uses_concurrent_floor_without_volume_extrapolation(
+    budget_ms, swaps
+):
+    from vllm.distributed.eplb.freebalance import (
+        FreeBalanceBudget,
+        FreeBalancePlacement,
+    )
+    from vllm.distributed.eplb.freebalance_planner import FreeBalanceCost, plan_swaps
+
+    placement = FreeBalancePlacement(0, 0, 0, torch.arange(8))
+    budget = FreeBalanceBudget((budget_ms,) * 2, ((0, budget_ms), (budget_ms, 0)))
+    # An isolated 8.6 ms estimate cannot overrule a measured 65.2 ms floor.
+    cost = FreeBalanceCost(
+        ((0, 0), (0, 0)), ((0, 2), (2, 0)), (0, 0), ((0, 65.2), (65.2, 0))
+    )
+    plan = plan_swaps(
+        [10, 10, 1, 1, 0, 0, 0, 0], placement, budget, [1] * 8, cost, max_swaps=1
+    )
+    assert len(plan.swaps) == swaps
+    assert plan.rank_cost_ms == (65.2, 65.2) if swaps else plan.rank_cost_ms == (0, 0)
+    assert sorted(plan.new_physical_to_logical.tolist()) == list(range(8))
+
+
+@pytest.mark.parametrize("budget_ms,expected_swaps", [(3.9, 0), (4.0, 1)])
+def test_freebalance_swap_charges_the_slower_direction_floor(budget_ms, expected_swaps):
+    """A bidirectional swap must fit the measured floor in either direction."""
+    from vllm.distributed.eplb.freebalance import (
+        FreeBalanceBudget,
+        FreeBalancePlacement,
+    )
+    from vllm.distributed.eplb.freebalance_planner import FreeBalanceCost, plan_swaps
+
+    placement = FreeBalancePlacement(0, 0, 0, torch.arange(4))
+    budget = FreeBalanceBudget((budget_ms, budget_ms), ((0, budget_ms), (budget_ms, 0)))
+    cost = FreeBalanceCost(((0, 0), (0, 0)), ((0, 2), (2, 0)), (0, 0), ((0, 1), (4, 0)))
+    plan = plan_swaps([10, 9, 0, 0], placement, budget, [1] * 4, cost, max_swaps=1)
+    assert len(plan.swaps) == expected_swaps
+    assert plan.rank_cost_ms == ((4.0, 4.0) if expected_swaps else (0.0, 0.0))
+
+
+@pytest.mark.parametrize(
+    "baseline,observed,pair,expected",
+    [
+        ([55.0, 220.0], [55.0, 220.0], (0, 1), 0.0),
+        ([55.0, 220.0], [56.0, 220.5], (0, 1), 1.0),
+        ([55.0, 220.0, 10.0, 400.0], [54.0, 218.0, 1000.0, 1000.0], (0, 1), 0.0),
+    ],
+)
+def test_freebalance_interference_compares_each_transfer_rank_to_its_baseline(
+    baseline, observed, pair, expected
+):
+    from vllm.distributed.eplb.freebalance_planner import attention_interference_ms
+
+    assert attention_interference_ms(baseline, observed, pair) == expected
+
+
+@pytest.mark.parametrize("entered_at", [[100.0, 100.5], [100.5, 100.5]])
+def test_freebalance_collective_cost_excludes_wait_for_late_attention_rank(entered_at):
+    from vllm.distributed.eplb.freebalance_planner import collective_service_ms
+
+    assert collective_service_ms(entered_at, 100.5009765625) == 0.9765625
+
+
+@pytest.mark.parametrize("budget_ms,expected", [(3.99, 0), (4.0, 1)])
+def test_freebalance_measured_writeback_is_charged_to_both_endpoints(
+    budget_ms, expected
+):
+    from vllm.distributed.eplb.freebalance import (
+        FreeBalanceBudget,
+        FreeBalancePlacement,
+    )
+    from vllm.distributed.eplb.freebalance_planner import FreeBalanceCost, plan_swaps
+
+    placement = FreeBalancePlacement(0, 0, 0, torch.arange(4))
+    budget = FreeBalanceBudget((budget_ms, budget_ms), ((0, 10), (10, 0)))
+    cost = FreeBalanceCost(((0, 0), (0, 0)), ((0, 2), (2, 0)), (0.5, 3.0))
+    plan = plan_swaps([10, 9, 0, 0], placement, budget, [1] * 4, cost, max_swaps=1)
+    assert len(plan.swaps) == expected
+    assert plan.rank_cost_ms == ((1.5, 4.0) if expected else (0.0, 0.0))

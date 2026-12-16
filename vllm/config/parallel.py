@@ -171,6 +171,11 @@ def _resolve_all2all_backend(config: "ParallelConfig") -> All2AllBackend:
 class EPLBConfig:
     """Configuration for Expert Parallel Load Balancing (EP)."""
 
+    freebalance_mode: Literal["off", "observe", "migrate"] = "off"
+    """Residual pre-routing mode. `observe` records prefill diagnostics;
+    `migrate` permits calibrated, budget-constrained pure expert swaps.
+    Mutually exclusive with periodic `enable_eplb`."""
+
     window_size: int = Field(default=1000, gt=0)
     """Window size for expert load recording."""
     step_interval: int = Field(default=3000, gt=0)
@@ -693,6 +698,58 @@ class ParallelConfig:
                 f"(--api-server-count=1), but got {self._api_process_count}. "
                 "The FT system assumes one AsyncMPClient manages all engines."
             )
+
+        if self.eplb_config.freebalance_mode != "off":
+            if (
+                self.eplb_config.freebalance_mode == "migrate"
+                and self.eplb_config.communicator
+                not in (None, "torch_nccl", "symm_mem")
+            ):
+                raise ValueError(
+                    "FreeBalance migration requires torch_nccl or symm_mem."
+                )
+            if (
+                self.eplb_config.freebalance_mode == "migrate"
+                and self.data_parallel_size < 2
+            ):
+                raise ValueError(
+                    "FreeBalance migration requires at least two DP+EP ranks."
+                )
+            if (
+                self.eplb_config.freebalance_mode == "migrate"
+                and self.expert_placement_strategy != "linear"
+            ):
+                raise ValueError(
+                    "FreeBalance migration requires linear initial placement."
+                )
+            if self.enable_eplb:
+                raise ValueError(
+                    "FreeBalance is mutually exclusive with periodic EPLB."
+                )
+            if (
+                self.tensor_parallel_size != 1
+                or self.pipeline_parallel_size != 1
+                or self.prefill_context_parallel_size != 1
+                or self.decode_context_parallel_size != 1
+            ):
+                raise ValueError("FreeBalance requires TP=PP=PCP=DCP=1.")
+            if self.enable_dbo or self.enable_elastic_ep or self.enable_fault_tolerance:
+                raise ValueError("FreeBalance does not support DBO, elastic EP or FT.")
+            if self.nnodes != 1 or self.data_parallel_size_local not in (
+                0,
+                self.data_parallel_size,
+            ):
+                raise ValueError("FreeBalance requires all DP ranks on one node.")
+            if self.eplb_config.num_redundant_experts not in (None, 0):
+                raise ValueError("FreeBalance requires zero redundant experts.")
+            if self.data_parallel_size > 1 and (
+                not self.enable_expert_parallel
+                or self.all2all_backend != "allgather_reducescatter"
+            ):
+                raise ValueError(
+                    "FreeBalance observation with DP>1 requires EP and "
+                    "allgather_reducescatter."
+                )
 
         picked_by_auto = self.all2all_backend == "auto"
         self.all2all_backend = _resolve_all2all_backend(self)

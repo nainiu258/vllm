@@ -11,6 +11,7 @@ import torch.nn as nn
 
 from vllm.config import ModelConfig
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.eplb.freebalance import FreeBalanceCoordinator
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import (
     MixtureOfExperts,
@@ -92,6 +93,7 @@ class EPLBController:
         self.parallel_config = parallel_config
         self.device = device
         self.state: EplbState | None = None
+        self.freebalance: FreeBalanceCoordinator | None = None
         self.suppressed = False
         self._has_registered_models = False
 
@@ -115,6 +117,7 @@ class EPLBController:
 
     def prepare_load(self) -> None:
         self.state = None
+        self.freebalance = None
         self._has_registered_models = False
         if self.parallel_config.enable_eplb:
             self.state = EplbState(self.parallel_config, self.device)
@@ -162,6 +165,15 @@ class EPLBController:
 
     def maybe_register_model(self, model: nn.Module, model_config: ModelConfig) -> bool:
         if not self.parallel_config.enable_eplb:
+            mode = self.parallel_config.eplb_config.freebalance_mode
+            if mode != "off":
+                self.freebalance = FreeBalanceCoordinator.from_model(
+                    model,
+                    self.device,
+                    migrate=mode == "migrate",
+                    communicator=self.parallel_config.eplb_config.communicator
+                    or "torch_nccl",
+                )
             return False
 
         moe_model = get_mixture_of_experts_model(model)

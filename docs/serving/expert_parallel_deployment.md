@@ -217,6 +217,250 @@ Enable EPLB with the `--enable-eplb` flag.
 
 When enabled, vLLM collects load statistics with every forward pass and periodically rebalances expert distribution.
 
+### FreeBalance pre-routing observation
+
+`--eplb-config '{"freebalance_mode":"observe"}'` enables experimental
+residual workload prediction without migrating or replicating experts. The
+default is `"off"`; `"migrate"` enables the calibrated pure-swap path described
+below. Neither mode can be combined with `--enable-eplb`.
+
+Supported configuration: CUDA, BF16 Qwen3-MoE without quantization or LoRA,
+`--enforce-eager`, TP=PP=PCP=DCP=1, and a modular MoE backend such as Triton.
+DBO, speculative decoding, elastic EP, fault tolerance, simulated routing
+and cross-node DP are not supported. Single-rank observation works without
+EP. For multiple local DP ranks, enable EP and explicitly select
+`--all2all-backend allgather_reducescatter`. FreeBalance uses an isolated EPLB
+process group for global prediction statistics and host agreement; it does
+not enable periodic EPLB or move expert weights.
+
+On each local pure-prefill forward, the target layer gate runs on a protected
+copy of its pre-attention residual stream in a separate CUDA stream. Dense
+layers, padding and warmup are not observed. Every participating rank votes
+on the batch: an active decode/mixed rank or an unready rank disables
+observation for the whole group. A serving rank with no real tokens votes
+as an empty participant, skips the gate, and contributes zero counts while
+participating in all statistics collectives. All-empty batches are disabled.
+
+Each `FreeBalance observation` log reports the model layer and MoE-layer
+indices, local rank, real token count, normalized count error
+(`sum(abs(predicted - actual)) / sum(actual)`), top-k hit rate (fraction of
+actual assignments recovered by the prediction), and `prediction_gpu_ms`.
+The GPU timer includes the residual copy, stream handoff, gate, logical
+top-k and histogram; it excludes attention, expert execution, comparison
+metrics, host reporting and any migration. The elapsed window includes
+stream handoff and queued work on the shared statistics stream; it is not
+an isolated gate-kernel timer. Actual counts come from the
+normal router before physical mapping. The token slice follows the actual
+MoE dispatch order: legacy pre-routing all-gather uses the originating
+rank's slice; modular post-routing dispatch uses local IDs directly. Global
+predicted/actual counts are int64 SUM reductions, so replicated all-gather
+rows are not counted again.
+
+Logs additionally report `batch_id`, `placement_version`, `global_tokens`,
+`global_predicted_assignments`, `global_actual_assignments`,
+`global_count_error` and `global_topk_hit`. Local hit/error remain local
+metrics (zero for an empty rank); global hit is weighted by actual expert
+assignments, not an average of rank means.
+
+Fixed-width host headers validate the collective phase, batch, model layer,
+MoE layer and placement version before device statistics are exchanged.
+Initial placement is read from the model's real local expert maps. Each
+batch owns independent mapping/count snapshots and completion events.
+All statistics collectives share one ordered stream and a group separate
+from the MoE forward collectives.
+
+Rank/link migration budgets are shared using elementwise MIN, rejecting
+negative/non-finite or inconsistent shapes. Observation supplies zero budgets
+and never performs calibration or migration. The migration path separately
+calibrates rank/link costs and exact attention shapes.
+
+Observation performs host agreement and statistics collectives, synchronizes
+to report metrics after the model forward, and adds copy, prediction and
+comparison work. It is a diagnostic mode, not an
+acceleration claim or a serving-performance benchmark. Prediction does not
+write routing-capture buffers, change formal routing or record EPLB load.
+Turning the mode off allocates no observation streams or GPU buffers.
+
+To collect reproducible local prediction diagnostics, select an idle GPU
+with `CUDA_VISIBLE_DEVICES` and run:
+
+```bash
+CUDA_VISIBLE_DEVICES=<idle-gpu> .venv/bin/python \
+  benchmarks/benchmark_freebalance_prediction.py \
+  --model <local-qwen3-moe-checkpoint> --mode observe \
+  --tokens 256 1024 --repeats 3 --output-json /tmp/freebalance-observe.json
+```
+
+Repeat with `--mode off` and a different output file to compare the generated
+tokens and logprobs. This benchmark warms up once, resets diagnostic records,
+and then measures the specified repetitions. Its JSON contains per-layer
+observations and aggregate prediction metrics, not serving speedup.
+
+For dataset inputs, use `--input-jsonl <prepared-prompts.jsonl>` instead of
+`--tokens`. Each row must contain `prompt_token_ids` encoded with the same
+model tokenizer. Other fields (for example `dataset` and `source_id`) are
+retained in each observation. `--batch-size` controls how many samples are
+submitted together and defaults to one. Dataset runs generate one output
+token per request and measure prefill routing only; no dataset answer score
+is computed. Record prompt formatting and truncation when comparing results.
+
+### FreeBalance calibrated pure swaps
+
+`--eplb-config '{"freebalance_mode":"migrate"}'` enables eager, pure-prefill
+expert swaps with no redundant expert slots. It uses the observation support
+matrix above and additionally requires at least two DP+EP ranks, linear
+initial placement and the native TritonExperts backend. The existing EPLB
+`communicator` field selects `torch_nccl` (the default) or `symm_mem` for weight
+transfers. `symm_mem` reuses the existing symmetric-memory peer-copy backend
+and requires all ranks in one NVLink domain; its CPU completion barriers and
+staging allocation are included in measured costs. Other communicators are
+rejected for this migration mode rather than silently ignored. Formal
+routing still selects logical experts using the target layer's real router;
+only the local expert map and its corresponding weights change.
+
+A persistent worker performs global prediction aggregation and deterministic
+CPU planning while attention proceeds. Migration reduces only the small
+expert-count vector on the CPU group; hidden states stay on the GPU. A single
+pinned CPU buffer stages prediction counts. The producer queues this copy on
+the prediction stream before launching attention; the worker only waits for
+the completion event and performs the exact CPU SUM. It does not enqueue a
+late D2H behind attention. This retains the source-snapshot dependency and
+does not remove upstream GPU waits. The
+objective is max rank load plus variance divided by total assignment count.
+Automatic migration is limited to one expert swap per layer. Every rank and
+directed link must fit its budget; fixed-plan correctness tests may exercise
+multiple swaps independently of this automatic policy.
+
+After the global pure-prefill vote, batches whose maximum actual chunk across
+ranks is less than 16384 tokens return to native execution without prediction,
+calibration or transfers. This is an experimental support limit based on the
+measured short-window overhead, not a guarantee of speedup for longer chunks.
+The migration buffer is still allocated when the mode is enabled.
+
+The first eligible forward calibrates BF16 weight transfers into staging
+buffers. NCCL calibration uses two payload sizes; push transports use
+one- and two-expert swaps into staging with no model writeback. Exact attention shapes include model layer, query/context lengths
+and actual chunk-token distribution across ranks. The first two baseline
+samples have zero migration budget; the cold sample is not used to authorize
+migration or permanently disable a warmed shape.
+
+For each exact shape and rank pair, two additional single-swap staging probes
+measure transfers concurrent with real attention. Probes do not write model
+weights or change placement versions. Unmeasured links cannot authorize swaps.
+The per-link cost floor is the maximum observed transfer plus estimated
+attention interference, multiplied by 1.25 with a further 0.1 ms allowance.
+Interference compares each endpoint with its own baseline; another rank's
+intrinsic attention duration or nonparticipant delays do not count as copy
+interference. The shared budget still uses the smallest baseline window.
+Actual committed writeback GPU durations update a separate per-rank cost floor
+for the same shape, with a 25% margin and 0.1 ms allowance. All ranks use the
+same gathered observations; the original isolated writeback cost is a floor,
+not a replacement for measured concurrent writeback.
+Probe time and bytes are reported separately and do not enlarge the baseline
+attention window. This empirical floor is not a bound under arbitrary future
+contention, and it is not extrapolated to multiple-swap transfer volumes.
+
+Budgets use the minimum warmed baseline window and maximum observed pipeline
+and commit overhead, with an additional 20% window margin and 0.2 ms floor.
+The calibration collective records each rank's host entry time. In the
+single-node deployment, the shared monotonic clock separates waiting for a
+late attention rank from service after the last rank enters. Raw CPU wait,
+service and peer wait are all retained in diagnostics and total timing; only
+the service component estimates repeatable collective overhead. This does not
+remove synchronization, enlarge the smallest baseline window or override the
+pre-transfer elapsed-time check.
+Known shapes with exhausted windows or calibrated transfer costs exceeding
+the budget skip prediction and per-layer statistics. Actual max/mean load is
+not reported for skipped layers. Plans are also discarded before copying if
+measured preparation time leaves insufficient window.
+
+Transfers enter a single layer-sized staging buffer. Before formal routing,
+the background worker finishes the transfer, writes back changed slots, updates
+the native expert map and agrees on the next version on all ranks. Prediction
+waits for the producer snapshot event, which is ordered after prior uses of the
+weights; the current layer does not read experts until after attention. The
+main thread waits for the published commit and its GPU event before formal
+routing. Thus writeback can overlap attention without locally bypassing the
+layer boundary. Diagnostics include commit completion and exposed GPU tail. When placement
+changes, only the weighted BF16 route rows belonging to displaced experts are
+returned by P2P to their original reduction owners. This retains the original
+checkpoint's rank grouping without an all-reduce over every route row. Index
+selection, synchronization and P2P costs are part of migration execution. For
+one-token-per-rank decode, all ranks instead reduce the tiny dense route tensor,
+avoiding dynamic-index CPU synchronization. The return communicator is warmed
+collectively at initialization so neutral ranks can safely join this path. Isolated link calibration may
+underestimate transfers concurrent with attention; the margin is not a timing
+guarantee. An already-started transfer that exceeds its window is safely
+awaited; it is never locally
+abandoned after some ranks have changed maps. Empty ranks participate in the
+protocol, while decode and mixed forwards do not initiate migration.
+
+Migration does not emit synchronous per-layer INFO logs. Bounded diagnostic
+records include attention/transfer intervals, planner and commit time, exposed
+tail, old/new placement versions, bytes, swaps and realized max/mean load. Actual
+routing counts are copied through a separate pinned buffer and summed on the
+CPU group by the background worker. Formal FFN execution can proceed while
+these diagnostics complete. The next layer drains the previous statistics
+job before prediction, and batch completion drains the final job; this keeps
+collective ordering and the one-in-flight-layer contract intact.
+The predictor, statistics, CPU planner and commit still have overhead; the
+mode is experimental and does not guarantee a speedup.
+
+Use `benchmarks/benchmark_freebalance_migration.py` through torchrun on idle
+GPUs to compare `--mode off`, `observe`, `migrate`, and `eplb` in separate
+processes with identical checkpoints and prompt order. `--communicator symm_mem`
+selects peer-copy staging for that experiment. It reports prefill
+decoder-stack GPU intervals and decode intervals per step and cumulatively,
+excluding dummy/padding forwards. Decode timing excludes embedding, LM head
+and sampling. Warmup records and per-link concurrent profiles retain probe
+costs even when later trials skip migration. `--profile-dir` can export CPU/CUDA
+traces from warmup index 1 into an existing directory. This is an intrusive
+diagnostic run: profiler timings and its affected calibration must not be used
+as normal performance measurements. Run the unprofiled benchmark separately. Offline generation time is not
+serving TTFT or ITL, and a no-swap fallback is not evidence of migration gain.
+
+### Experimental prediction-assisted OEWF benchmark
+
+`benchmarks/benchmark_oewf.py` installs an experimental runtime into a native
+Qwen3-MoE `LLM` for a controlled offline experiment. This is not a server
+feature, a replacement for DeepEP, or a reproduction of the published
+CascadeEP engine. Periodic EPLB and FreeBalance observation must remain off.
+
+The prototype supports single-node CUDA, BF16, eager execution, TP=PP=1,
+DP=EP=2 or 4, nonempty unchunked prefills, all-sparse Qwen3-MoE layers, and
+no quantization, shared experts, redundancy, LoRA or speculative decoding.
+Decode uses native vLLM. Use only idle GPUs and keep the visible GPU count
+within the experiment's resource limit.
+
+It compares native vLLM, ready-token execution without fetching (`async`),
+a post-dispatch OEWF policy (`original`), current-layer donor estimation
+(`estimate`), early weight fetching (`early`), and early fetching with one
+real-routing correction (`hybrid`). The original policy here is a
+PyTorch/Gloo/NCCL/Triton baseline, not the authors' implementation.
+
+All experimental modes use the same fixed placement, real expert weights,
+streamFFN threshold and temporary buffer. A versioned coordinator transfers
+ownership only before submission; donors never wait for weight readiness.
+The helper returns weighted route rows to the original owner before native
+BF16 top-k reduction, avoiding extra rounding from split partial sums.
+
+```bash
+CUDA_VISIBLE_DEVICES=<idle-gpu-a>,<idle-gpu-b> .venv/bin/python \
+  -m torch.distributed.run --standalone --nproc_per_node=2 \
+  benchmarks/benchmark_oewf.py --model <local-qwen3-moe-checkpoint> \
+  --input-jsonl <prepared-prompts.jsonl> --groups 4 --repeats 5 \
+  --buffer-experts 4 --early-experts 2 --output-json /tmp/oewf.json
+```
+
+JSONL rows contain `prompt_token_ids`; consecutive rows form one DP group.
+`--lengths` can instead generate explicitly labeled synthetic prompts.
+The script calibrates actual expert GEMMs and weight-transfer latency, warms
+each mode, randomizes paired measurements, and rejects output mismatches.
+Output includes per-layer GPU intervals, fetched bytes and accepted work.
+The GPU envelope includes host scheduling gaps and first-token sampling.
+Offline one-token generation latency is not serving p95 TTFT or throughput;
+these measurements alone cannot substantiate exceeding CascadeEP's claims.
+
 ### Multimodel EPLB with speculative decoding
 
 When speculative decoding uses a draft model that implements `MixtureOfExperts`
@@ -262,6 +506,7 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 
 | Parameter | Description | Default |
 | --------- | ----------- | ------- |
+| `freebalance_mode` | Residual pre-routing: `"off"`, `"observe"` diagnostics, or `"migrate"` calibrated pure swaps. Mutually exclusive with `--enable-eplb`. | `"off"` |
 | `window_size` | Number of engine steps to track for rebalancing decisions | 1000 |
 | `step_interval` | Frequency of rebalancing (every N engine steps) | 3000 |
 | `log_balancedness` | Log balancedness metrics (avg tokens per expert ÷ max tokens per expert) | `false` |
